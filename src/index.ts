@@ -473,8 +473,6 @@ const createPlugin = (app: ChartProviderApp): Plugin => {
         } provider(s) will be released)`
       )
       pluginActive = false
-      // Signal K unregisters resource providers when it stops a plugin.
-      providerRegistered = false
       stopWatchers()
       // Cancel any running seeding jobs so a disabled plugin doesn't keep
       // pulling tiles from remote providers in the background.
@@ -496,6 +494,10 @@ const createPlugin = (app: ChartProviderApp): Plugin => {
       chartProviders = {}
       sanitizedV1 = {}
       sanitizedV2 = {}
+      // Signal K unregisters a plugin's resource providers when it stops and
+      // may hand the `charts` default to another plugin. Re-register on the
+      // next start; the resource registry replaces by plugin id.
+      providerRegistered = false
       app.setPluginStatus('stopped')
     }
   }
@@ -513,6 +515,7 @@ const createPlugin = (app: ChartProviderApp): Plugin => {
 
     app.debug(`** loaded config: ${config}`)
     props = { ...config }
+    ChartDownloader.setDebugLogger((message) => app.debug(message))
 
     urlBase = `${app.config.ssl ? 'https' : 'http'}://localhost:${
       'getExternalPort' in app.config ? app.config.getExternalPort() : 3000
@@ -555,7 +558,7 @@ const createPlugin = (app: ChartProviderApp): Plugin => {
       const raw = (props.tokenProviders ?? [])[i]
       try {
         const cfg = validateTokenProviderConfig(raw, i)
-        const provider = chartProviderFromTokenConfig(cfg)
+        const provider = chartProviderFromTokenConfig(cfg, app)
         if (activeTokenProviders[provider.identifier]) {
           app.debug(
             `Duplicate token provider identifier "${provider.identifier}"; ` +

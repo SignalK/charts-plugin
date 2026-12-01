@@ -5,9 +5,18 @@
  * plugin-test.ts.
  */
 
+import os from 'os'
+import path from 'path'
 import { expect } from 'chai'
 import type { FeatureCollection } from 'geojson'
-import { ChartDownloader, TileSource } from '../src/chartDownloader'
+import {
+  ChartDownloader,
+  DEFAULT_USER_AGENT,
+  FailureKind,
+  isNonImageContentType,
+  TileSource,
+  withDefaultUserAgent
+} from '../src/chartDownloader'
 import {
   getTilesForGeoJSON,
   countTiles
@@ -166,6 +175,60 @@ describe('chartDownloader: getTilesForGeoJSON', () => {
 })
 
 describe('chartDownloader: fetchTileFromRemote', () => {
+  it('expands sharded host ranges in the remote URL', async () => {
+    const calls: string[] = []
+    const original = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls.push(typeof input === 'string' ? input : input.toString())
+      return new Response(Buffer.from('TILE'), { status: 200 })
+    }) as typeof fetch
+    try {
+      const provider = makeProvider({
+        remoteUrl: 'https://mt{0-3}.example.com/{z}/{x}/{y}'
+      })
+      const buffer = await ChartDownloader.fetchTileFromRemote(provider, {
+        x: 1,
+        y: 2,
+        z: 3
+      })
+      expect(buffer).to.be.instanceOf(Buffer)
+      expect(calls[0]).to.match(/^https:\/\/mt[0-3]\.example\.com\/3\/1\/2$/)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
+  it('emits redacted, decoded request and response URLs through the debug logger', async () => {
+    const messages: string[] = []
+    const original = globalThis.fetch
+    ChartDownloader.setDebugLogger((message) => messages.push(message))
+    globalThis.fetch = (async () =>
+      new Response(Buffer.from('TILE'), { status: 200 })) as typeof fetch
+    try {
+      const provider = makeProvider({
+        remoteUrl: 'https://user:pw@example.com/a%20b/{z}/{x}/{y}?key=SECRET'
+      })
+      const buffer = await ChartDownloader.fetchTileFromRemote(provider, {
+        x: 1,
+        y: 2,
+        z: 3
+      })
+      expect(buffer).to.be.instanceOf(Buffer)
+      expect(messages).to.have.length(2)
+      expect(messages[0]).to.contain('upstream tile request provider=unit')
+      expect(messages[0]).to.contain('url=https://example.com/a b/3/1/2')
+      expect(messages[1]).to.contain('status=200')
+      // Query strings and userinfo carry API keys and tokens.
+      for (const message of messages) {
+        expect(message).to.not.contain('SECRET')
+        expect(message).to.not.contain('pw@')
+      }
+    } finally {
+      globalThis.fetch = original
+      ChartDownloader.setDebugLogger(() => {})
+    }
+  })
+
   it('returns null when the provider has no remoteUrl', async () => {
     // Non-proxy providers still pass through this path from the seed job;
     // a null return is the well-defined signal, not a throw.
@@ -193,7 +256,10 @@ describe('chartDownloader: proxy without tile caching', () => {
     const originalFetch = globalThis.fetch
     const originalDiskSpace = ChartDownloader.hasDiskSpace
     let requests = 0
-    globalThis.fetch = async () => new Response(`remote-${++requests}`)
+    globalThis.fetch = async () =>
+      new Response(`remote-${++requests}`, {
+        headers: { 'content-type': 'image/png' }
+      })
     ChartDownloader.hasDiskSpace = async () => {
       throw new Error('Disk space must not be checked')
     }
@@ -212,5 +278,168 @@ describe('chartDownloader: proxy without tile caching', () => {
       globalThis.fetch = originalFetch
       ChartDownloader.hasDiskSpace = originalDiskSpace
     }
+  })
+})
+
+describe('chartDownloader: non-image upstream bodies', () => {
+  let original: typeof fetch
+  beforeEach(() => {
+    original = globalThis.fetch
+  })
+  afterEach(() => {
+    globalThis.fetch = original
+  })
+
+  // OSM answers a policy violation with HTTP 200 and an HTML notice. Before
+  // this guard the body was returned as a tile and written to the MBTiles
+  // cache, where it stayed for the coordinate even after the cause was fixed.
+  it('rejects an HTML notice served with HTTP 200', async () => {
+    globalThis.fetch = (async () =>
+      new Response('<!doctype html><h1>Access blocked</h1>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' }
+      })) as typeof fetch
+    const provider = makeProvider({
+      remoteUrl: 'https://tile.example.org/{z}/{x}/{y}.png'
+    })
+    const result = await ChartDownloader.fetchTileFromRemoteDetailed(provider, {
+      x: 1,
+      y: 2,
+      z: 3
+    })
+    expect(result.buffer).to.equal(null)
+    expect(result.failure.kind).to.equal(FailureKind.NotTileData)
+    expect(result.failure.status).to.equal(200)
+  })
+
+  it('accepts a tile whose response omits Content-Type', async () => {
+    // Plenty of tile endpoints label their responses badly; refusing those
+    // would break working configurations.
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200
+      })) as typeof fetch
+    const provider = makeProvider({
+      remoteUrl: 'https://tile.example.org/{z}/{x}/{y}.png'
+    })
+    const result = await ChartDownloader.fetchTileFromRemoteDetailed(provider, {
+      x: 1,
+      y: 2,
+      z: 3
+    })
+    expect(result.buffer).to.be.instanceOf(Buffer)
+    expect(result.failure.kind).to.equal(FailureKind.None)
+  })
+
+  it('accepts an image type the provider reports explicitly', async () => {
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' }
+      })) as typeof fetch
+    const provider = makeProvider({
+      remoteUrl: 'https://tile.example.org/{z}/{x}/{y}.jpg'
+    })
+    const result = await ChartDownloader.fetchTileFromRemoteDetailed(provider, {
+      x: 1,
+      y: 2,
+      z: 3
+    })
+    expect(result.buffer).to.be.instanceOf(Buffer)
+  })
+
+  it('classifies the content types that cannot be tile data', () => {
+    for (const type of [
+      'text/html',
+      'text/html; charset=utf-8',
+      'text/plain',
+      'application/json',
+      'application/xml',
+      'application/xhtml+xml',
+      'TEXT/HTML'
+    ]) {
+      expect(isNonImageContentType(type), type).to.equal(true)
+    }
+    for (const type of [
+      '',
+      'image/png',
+      'image/webp',
+      'application/octet-stream'
+    ]) {
+      expect(isNonImageContentType(type), type).to.equal(false)
+    }
+  })
+})
+
+describe('chartDownloader: hasDiskSpace', () => {
+  beforeEach(() => {
+    ChartDownloader.resetForTests()
+    // Clear the seeded result so a passing test proves a real disk check ran.
+    ;(
+      ChartDownloader as unknown as { lastDiskSpaceResult: boolean }
+    ).lastDiskSpaceResult = false
+  })
+
+  // Real-world case: the tile cache and exports directories on a normal disk.
+  it('reports space for an existing directory', async () => {
+    expect(await ChartDownloader.hasDiskSpace(os.tmpdir())).to.equal(true)
+  })
+
+  // The charts path may not exist yet before the first tile is cached.
+  it('falls back to the nearest existing parent of a missing path', async () => {
+    const missing = path.join(os.tmpdir(), 'charts-plugin-missing', 'cache')
+    expect(await ChartDownloader.hasDiskSpace(missing)).to.equal(true)
+  })
+})
+
+describe('chartDownloader: upstream User-Agent', () => {
+  type Call = { url: string; init: RequestInit | undefined }
+  let calls: Call[]
+  let original: typeof fetch
+  beforeEach(() => {
+    calls = []
+    original = globalThis.fetch
+    globalThis.fetch = (async (
+      input: string | URL | Request,
+      init?: RequestInit
+    ) => {
+      calls.push({ url: String(input), init })
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 })
+    }) as typeof fetch
+  })
+  afterEach(() => {
+    globalThis.fetch = original
+  })
+  const sentHeaders = () => calls[0]!.init!.headers as { [k: string]: string }
+
+  // OSM's tile servers block Node's default "node" agent with a 200 "Access
+  // blocked" PNG, so a provider without headers must still identify itself.
+  it('sends the plugin User-Agent when the provider sets none', async () => {
+    const provider = makeProvider({
+      remoteUrl: 'https://tile.example.org/{z}/{x}/{y}.png'
+    })
+    await ChartDownloader.fetchTileFromRemote(provider, { x: 1, y: 2, z: 3 })
+    expect(sentHeaders()['User-Agent']).to.equal(DEFAULT_USER_AGENT)
+    expect(DEFAULT_USER_AGENT).to.match(
+      /^signalk-charts-plugin\/\d+\.\d+\.\d+ /
+    )
+  })
+
+  it('keeps a configured User-Agent in any case and adds no second one', async () => {
+    const provider = makeProvider({
+      remoteUrl: 'https://tile.example.org/{z}/{x}/{y}.png',
+      headers: { 'user-agent': 'MyBoat/1.0', 'X-Key': 'k' }
+    })
+    await ChartDownloader.fetchTileFromRemote(provider, { x: 1, y: 2, z: 3 })
+    expect(sentHeaders()).to.deep.equal({
+      'user-agent': 'MyBoat/1.0',
+      'X-Key': 'k'
+    })
+  })
+
+  it('does not mutate the provider headers', () => {
+    const headers = { 'X-Key': 'k' }
+    withDefaultUserAgent(headers)
+    expect(headers).to.deep.equal({ 'X-Key': 'k' })
   })
 })

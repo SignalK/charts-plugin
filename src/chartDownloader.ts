@@ -1,7 +1,7 @@
+import fs from 'fs'
 import path from 'path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { BBox } from 'geojson'
-import checkDiskSpace from 'check-disk-space'
 import { ChartProvider, MBTilesHandle } from './types'
 import { lonLatToMercator, tileToBBox } from './projection'
 import { exportMbtilesPath, EXPORTS_DIR } from './cacheLayout'
@@ -43,6 +43,62 @@ import {
   purgeAllOrphanImages,
   vacuumMbtiles
 } from './chartDownloaderMBTilesHelpers'
+import { redactUrl } from './tokenProvider'
+
+const pluginVersion = (): string => {
+  try {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')
+    ) as { version?: string }
+    return pkg.version ?? 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
+ * Sent upstream when a provider configures no User-Agent of its own.
+ * Without it Node's fetch identifies as plain `node`, which public tile
+ * servers block: tile.openstreetmap.org answers with HTTP 200 and an
+ * "Access blocked" PNG that is then cached like a real tile.
+ */
+export const DEFAULT_USER_AGENT = `signalk-charts-plugin/${pluginVersion()} (+https://github.com/SignalK/charts-plugin)`
+
+/** Provider headers plus DEFAULT_USER_AGENT unless one is already set (any case). */
+export const withDefaultUserAgent = (
+  headers: { [key: string]: string } | undefined
+): { [key: string]: string } => {
+  const out = { ...(headers ?? {}) }
+  if (!Object.keys(out).some((k) => k.toLowerCase() === 'user-agent')) {
+    out['User-Agent'] = DEFAULT_USER_AGENT
+  }
+  return out
+}
+
+/**
+ * True for content types that cannot be tile data.
+ *
+ * Tile servers answer policy violations and rate limits with an HTML page,
+ * sometimes with HTTP 200 attached (tile.openstreetmap.org's "Access
+ * blocked" notice is the usual one). Such a body must not reach the cache:
+ * the cache is consulted before the network, so one stored notice hides the
+ * real problem for that coordinate indefinitely.
+ *
+ * Only types that positively cannot be an image are rejected. A provider
+ * that sends no Content-Type at all, or a generic binary type, is still
+ * accepted — plenty of tile endpoints label their responses badly, and
+ * refusing those would break working configurations.
+ */
+export const isNonImageContentType = (contentType: string): boolean => {
+  const type = contentType.split(';')[0]!.trim().toLowerCase()
+  if (type === '') return false
+  return (
+    type.startsWith('text/') ||
+    type === 'application/json' ||
+    type === 'application/xml' ||
+    type === 'application/xhtml+xml'
+  )
+}
 
 export enum State {
   Stopped,
@@ -84,7 +140,15 @@ export enum FailureKind {
   HttpClient = 'http_4xx',
   HttpServer = 'http_5xx',
   Network = 'network',
-  NoRemoteUrl = 'no_remote_url'
+  NoRemoteUrl = 'no_remote_url',
+  /**
+   * HTTP 200, but the body is a web page rather than tile data. Tile servers
+   * answer the "you are blocked / over quota" case this way, sometimes with a
+   * 200 alongside an HTML notice. Treating that as a tile caches the notice
+   * for the coordinate for good, because the cache is consulted before the
+   * network on every later request.
+   */
+  NotTileData = 'not_tile_data'
 }
 
 export interface TileFetchFailure {
@@ -109,12 +173,26 @@ export type FailureCounts = Partial<Record<FailureKind, number>>
 // Per-provider override available via OnlineChartProvider.timeoutMs and
 // TokenProviderConfig.tile.timeoutMs (added on the same change).
 const TILE_FETCH_TIMEOUT_MS = 10000
+// Sharded remote hosts in provider URLs, e.g. mt{0-3}.google.com.
+const URL_RANGE_PLACEHOLDER = /\{(\d+)-(\d+)\}/g
 // Default backoff before a single retry on a transient 5xx (502/503).
 // Picked to be long enough that an upstream momentary blip clears, short
 // enough that 32 workers don't all stall on a hard outage. Configurable
 // at runtime via ChartDownloader.tileRetryBackoffMs (test harness sets
 // it to 0 to keep mocked-503 tests fast).
 const DEFAULT_TILE_RETRY_BACKOFF_MS = 1500
+
+// Log the URL without its query string or userinfo, which is where providers
+// put API keys and tokens, and with the path percent-decoded for reading.
+// Falls back to the redacted string for malformed percent escapes.
+const urlForLog = (url: string): string => {
+  const redacted = redactUrl(url)
+  try {
+    return decodeURIComponent(redacted)
+  } catch {
+    return redacted
+  }
+}
 
 export class ChartSeedingManager {
   public static ActiveJobs: { [key: number]: ChartDownloader } = {}
@@ -176,6 +254,11 @@ export class ChartDownloader {
   // See DEFAULT_TILE_RETRY_BACKOFF_MS. Public so the test harness can drop
   // it to 0; production code should treat it as read-only.
   public static tileRetryBackoffMs: number = DEFAULT_TILE_RETRY_BACKOFF_MS
+  private static debugLog: (message: string) => void = () => {}
+
+  public static setDebugLogger(logger: (message: string) => void): void {
+    ChartDownloader.debugLog = logger
+  }
 
   private id: number = ChartDownloader.nextJobId++
 
@@ -683,6 +766,11 @@ export class ChartDownloader {
       .replace('{x}', tile.x.toString())
       .replace('{y}', tile.y.toString())
       .replace('{-y}', (Math.pow(2, tile.z) - 1 - tile.y).toString())
+      .replace(URL_RANGE_PLACEHOLDER, (_, lo: string, hi: string) => {
+        const a = parseInt(lo, 10)
+        const b = parseInt(hi, 10)
+        return String(a + Math.floor(Math.random() * (b - a + 1)))
+      })
 
     // Support {bbox} (EPSG:4326) and {bbox_3857} (EPSG:3857) for WMS-style sources.
     // {bbox} emits minLon,minLat,maxLon,maxLat — this is WMS 1.1.1 order, and also
@@ -706,24 +794,53 @@ export class ChartDownloader {
     }
 
     let lastFailure: TileFetchFailure = { kind: FailureKind.Network }
+    const logUrl = urlForLog(url)
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) {
         await new Promise((r) =>
           setTimeout(r, ChartDownloader.tileRetryBackoffMs)
         )
       }
+      ChartDownloader.debugLog(
+        `upstream tile request provider=${provider.identifier} ` +
+          `z=${tile.z} x=${tile.x} y=${tile.y} attempt=${attempt + 1} ` +
+          `url=${logUrl}`
+      )
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
       try {
         const response = await fetch(url, {
-          headers: provider.headers,
+          headers: withDefaultUserAgent(provider.headers),
           signal: controller.signal
         })
         // Clear the abort timer as soon as the response head is in. A long
         // body read was otherwise racing the timeout and could be aborted
         // mid-stream while the caller waited on arrayBuffer().
         clearTimeout(timeoutId)
+        ChartDownloader.debugLog(
+          `upstream tile response provider=${provider.identifier} ` +
+            `z=${tile.z} x=${tile.x} y=${tile.y} attempt=${attempt + 1} ` +
+            `status=${response.status} url=${logUrl}`
+        )
         if (response.ok) {
+          const contentType = response.headers.get('content-type') ?? ''
+          if (isNonImageContentType(contentType)) {
+            // A blocked or rate-limited tile server answers with a page, not
+            // an image, and sometimes with 200. Caching it would hide the
+            // real problem for every later request on this coordinate.
+            ChartDownloader.debugLog(
+              `upstream tile rejected provider=${provider.identifier} ` +
+                `z=${tile.z} x=${tile.x} y=${tile.y} ` +
+                `reason=content-type content-type=${contentType} url=${logUrl}`
+            )
+            return {
+              buffer: null,
+              failure: {
+                kind: FailureKind.NotTileData,
+                status: response.status
+              }
+            }
+          }
           const arrayBuffer = await response.arrayBuffer()
           return {
             buffer: Buffer.from(arrayBuffer),
@@ -752,6 +869,12 @@ export class ChartDownloader {
         return { buffer: null, failure: lastFailure }
       } catch (err) {
         clearTimeout(timeoutId)
+        ChartDownloader.debugLog(
+          `upstream tile error provider=${provider.identifier} ` +
+            `z=${tile.z} x=${tile.x} y=${tile.y} attempt=${attempt + 1} ` +
+            `error=${(err as Error).name}: ${(err as Error).message} ` +
+            `url=${logUrl}`
+        )
         // AbortError vs other network errors: the timeout's controller.abort
         // throws an AbortError. Treat any other thrown error as Network.
         const isAbort =
@@ -795,6 +918,9 @@ export class ChartDownloader {
     }
 
     try {
+      // check-disk-space is ESM-only and exports no require entry, so this
+      // CommonJS build can only reach it through a real dynamic import.
+      const { checkDiskSpace } = await import('check-disk-space')
       const { free } = await checkDiskSpace(path)
       ChartDownloader.lastDiskSpaceResult =
         free >= ChartDownloader.MINIMUM_FREE_DISK_SPACE
@@ -824,5 +950,6 @@ export class ChartDownloader {
     // Skip the production 1.5s backoff for mocked-503 tests; production
     // value is restored per the constant on plugin reload.
     ChartDownloader.tileRetryBackoffMs = 0
+    ChartDownloader.debugLog = () => {}
   }
 }
