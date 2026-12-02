@@ -16,6 +16,7 @@ import {
   bboxPolygon
 } from './chartDownloaderTileHelpers'
 import type { DatabaseSync } from 'node:sqlite'
+import { mbtilesUri, type MbtilesUri } from './mbtilesUri'
 
 // @signalk/mbtiles is loaded lazily because it `require('node:sqlite')` at its
 // own module top level, which throws ERR_UNKNOWN_BUILTIN_MODULE on Node < 22.
@@ -24,7 +25,7 @@ import type { DatabaseSync } from 'node:sqlite'
 // Deferring it to first use lets the guard run first. charts.ts loads the same
 // library the same way for the same reason.
 type MBTilesConstructor = new (
-  file: string,
+  uri: MbtilesUri,
   callback: (err: Error | null, mbtiles: MBTilesHandle) => void
 ) => MBTilesHandle
 
@@ -52,7 +53,7 @@ export async function openOrCreateMbtiles(
 
   return new Promise((resolve, reject) => {
     new MBTilesCtor(
-      `${mbtilesPath}?mode=rwc`,
+      mbtilesUri(mbtilesPath, 'rwc'),
       (err: Error | null, mbtiles: MBTilesHandle) => {
         if (err) {
           return reject(err)

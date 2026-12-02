@@ -5,6 +5,8 @@
  * scenarios in plugin-test.ts.
  */
 
+import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import { expect } from 'chai'
 import { findCharts } from '../src/charts'
@@ -84,5 +86,31 @@ describe('charts: findCharts', () => {
     )
     expect(errorFired).to.equal(true)
     expect(result).to.deep.equal({})
+  })
+})
+
+describe('charts: findCharts paths', () => {
+  let root: string
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'charts-find-'))
+  })
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // A chart path is a file path, not a URL: '#', '%' or a Windows drive
+  // letter in it must not change which file is opened.
+  it('opens an MBTiles chart whose directory name looks like URL syntax', async () => {
+    const dir = path.join(root, 'charts #1 %41')
+    fs.mkdirSync(dir)
+    fs.copyFileSync(
+      path.join(CHARTS_DIR, 'test.mbtiles'),
+      path.join(dir, 'test.mbtiles')
+    )
+    const result = await findCharts(dir)
+    expect(result.test, 'test.mbtiles in the odd directory').to.exist
+    expect(result.test!._fileFormat).to.equal('mbtiles')
+    expect(fs.readdirSync(root)).to.deep.equal(['charts #1 %41'])
+    result.test!._mbtilesHandle?.close(() => undefined)
   })
 })

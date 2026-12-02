@@ -3,6 +3,7 @@ import { XMLParser } from 'fast-xml-parser'
 import { Dirent, promises as fs } from 'fs'
 import pLimit from 'p-limit'
 import { ChartProvider, MBTilesHandle, MBTilesMetadata } from './types'
+import { mbtilesUri, type MbtilesUri } from './mbtilesUri'
 import { EXPORTS_DIR, WORKING_DIR } from './cacheLayout'
 
 // Parses tilemapresource.xml into a plain object. ignoreAttributes=false and
@@ -33,7 +34,7 @@ const xmlParser = new XMLParser({
 })
 
 type MBTilesConstructor = new (
-  file: string,
+  uri: MbtilesUri,
   callback: (err: Error | null, mbtiles: MBTilesHandle) => void
 ) => MBTilesHandle
 
@@ -189,7 +190,7 @@ function openMbtilesFile(
     // which needs the containing directory writable so SQLite can create its
     // rollback journal. That breaks read-only mounts (Docker volumes, NFS,
     // SMB) with SQLITE_CANTOPEN even though the plugin never writes.
-    const instance = new MBTiles(`${file}?mode=ro`, (err, mbtiles) => {
+    const instance = new MBTiles(mbtilesUri(file, 'ro'), (err, mbtiles) => {
       if (err) return reject(err)
       mbtiles.getInfo((infoErr, metadata) => {
         if (infoErr) return reject(infoErr)
