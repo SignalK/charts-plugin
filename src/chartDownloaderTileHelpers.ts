@@ -211,7 +211,14 @@ export function lonLatToTileXY(
       2) *
       n
   )
-  return [x, y]
+  // Longitude 180 (an edge split at the antimeridian) and latitudes past the
+  // Web Mercator limit would give an index one past the last tile, or
+  // beyond: tile columns and rows run from 0 to n - 1.
+  return [clampIndex(x, n), clampIndex(y, n)]
+}
+
+function clampIndex(index: number, n: number): number {
+  return Math.min(n - 1, Math.max(0, index))
 }
 
 export function tileToBBox(x: number, y: number, z: number): BBox {
@@ -301,6 +308,33 @@ function subdivide(tile: Tile): Tile[] {
   ]
 }
 
+// Whether a tile lies within the tile range that covers a bbox at its zoom,
+// computed the same way as in getTilesForGeoJSON.
+function inTileRange(tile: Tile, polygonBBox: BBox): boolean {
+  const [minX, minY] = lonLatToTileXY(polygonBBox[0], polygonBBox[3], tile.z)
+  const [maxX, maxY] = lonLatToTileXY(polygonBBox[2], polygonBBox[1], tile.z)
+  return tile.x >= minX && tile.x <= maxX && tile.y >= minY && tile.y <= maxY
+}
+
+// Tiles from minZoom to maxZoom inside one tile at zoom z, itself included
+// when z >= minZoom: each zoom level holds four times the tiles of the one
+// above, so this is the geometric sum of 4^(k - z) for those levels.
+// Example: z=0, minZoom=1, maxZoom=2 counts 4 + 16 = 20 tiles.
+function tilesBelow(z: number, minZoom: number, maxZoom: number): number {
+  const first = Math.max(z, minZoom)
+  if (first > maxZoom) return 0
+  return (Math.pow(4, maxZoom - z + 1) - Math.pow(4, first - z)) / 3
+}
+
+/**
+ * Estimates the number of tiles a seeding job covers, without listing them.
+ *
+ * Walks the tile pyramid depth first from zoom 0, so the stack holds at most
+ * three siblings per zoom level whatever the size of the area. A tile fully
+ * inside the polygon adds its whole subtree at once; only tiles on the
+ * polygon's edge are subdivided, so the work follows the length of the edge,
+ * not the area.
+ */
 export function countTilesAdaptiveIterative(
   geojson: FeatureCollection,
   minZoom: number,
@@ -316,37 +350,33 @@ export function countTilesAdaptiveIterative(
       continue
     }
     const polygonBBox = bbox(feature.geometry) as BBox
-    const stack: Tile[] = []
-
-    const minTile = lonLatToTileXY(polygonBBox[0], polygonBBox[3], minZoom)
-    const maxTile = lonLatToTileXY(polygonBBox[2], polygonBBox[1], minZoom)
-
-    for (let x = minTile[0]; x <= maxTile[0]; x++) {
-      for (let y = minTile[1]; y <= maxTile[1]; y++) {
-        stack.push({ x, y, z: minZoom })
-      }
-    }
+    const stack: Tile[] = [{ x: 0, y: 0, z: 0 }]
 
     while (stack.length > 0) {
       const tile = stack.pop()!
       const tileBBox = tileToBBox(tile.x, tile.y, tile.z)
 
-      // Fast bbox reject
-      if (!bboxIntersects(tileBBox, polygonBBox)) {
+      // Fast reject. The tile range per zoom is the one getTilesForGeoJSON
+      // seeds, which leaves out tiles that only touch the bbox along an edge.
+      if (
+        !bboxIntersects(tileBBox, polygonBBox) ||
+        !inTileRange(tile, polygonBBox)
+      ) {
         continue
       }
 
-      // This assumes that if all for corners of a tile is inside the polygon, then the whole tile is inside. This is not always true (e.g. a C shaped polygon), but should be good enough for estimation.
+      // This assumes that if all four corners of a tile are inside the
+      // polygon, the whole tile is. That is not always true (a C-shaped
+      // polygon), but close enough for an estimate.
       if (isTileFullyInside(tileBBox, feature.geometry as Polygon)) {
-        const levels = maxZoom - tile.z
-        count += (Math.pow(4, levels + 1) - 1) / 3
+        count += tilesBelow(tile.z, minZoom, maxZoom)
         continue
       }
       const tilePoly = bboxPolygon(tileBBox)
       if (!booleanIntersects(feature as Feature, tilePoly)) {
         continue
       }
-      count++
+      if (tile.z >= minZoom) count++
       if (tile.z < maxZoom) {
         const children = subdivide(tile)
 
