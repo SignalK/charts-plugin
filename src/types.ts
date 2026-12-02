@@ -42,6 +42,9 @@ export interface MBTilesHandle {
   // Internal node:sqlite database handle exposed by @signalk/mbtiles for
   // advanced operations (tile cache writes, vacuum, bulk delete).
   _db?: DatabaseSync
+  // Writes the tiles @signalk/mbtiles has queued in memory: putTile batches
+  // them, so its callback does not mean the tile is in the database yet.
+  _commit?: (callback: (err?: Error | null) => void) => void
 }
 
 // MBTiles metadata rows relevant to the plugin. `bounds` is commonly a

@@ -233,6 +233,13 @@ export class ChartSeedingManager {
     return downloader
   }
 
+  // Whether a seeding or delete job is running against a provider's cache.
+  public static hasRunningJob(identifier: string): boolean {
+    return Object.values(this.ActiveJobs).some((job) =>
+      job.isRunningFor(identifier)
+    )
+  }
+
   // Cancel all running jobs and clear the registry. Used when the plugin stops
   // so a disabled plugin doesn't keep pulling tiles in the background.
   public static cancelAll(): void {
@@ -294,6 +301,12 @@ export class ChartDownloader {
 
   get ID(): number {
     return this.id
+  }
+
+  isRunningFor(identifier: string): boolean {
+    return (
+      this.state === State.Running && this.provider.identifier === identifier
+    )
   }
 
   public async initalizeJobFromFeature(

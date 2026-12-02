@@ -437,6 +437,39 @@ async function createJob(action) {
   closeRegionModal()
 }
 
+// Remove every cached tile of the selected provider, so a tile cached while
+// the tile server answered with an error image is fetched again.
+async function clearCache() {
+  const select = document.getElementById('chartSelect')
+  const chart = select.value
+  if (!chart) return
+  const name = select.options[select.selectedIndex]?.text || chart
+  const confirmed = window.confirm(
+    `Delete every cached tile of "${name}"? Tiles seeded for offline use are removed too.`
+  )
+  if (!confirmed) return
+  const responseSpan = document.getElementById('response')
+  responseSpan.classList.remove('hidden')
+  try {
+    const resp = await fetch(
+      `/signalk/chart-tiles/cache/${encodeURIComponent(chart)}`,
+      { method: 'DELETE' }
+    )
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `Error ${resp.status}`)
+    }
+    const data = await resp.json()
+    responseSpan.textContent = `Cache cleared: ${data.deletedTiles} tiles deleted`
+  } catch (err) {
+    console.error('Error clearing the cache:', err)
+    responseSpan.textContent = err.message || 'Error clearing the cache'
+  }
+  setTimeout(() => {
+    responseSpan.textContent = ''
+    responseSpan.classList.add('hidden')
+  }, 4000)
+}
+
 function updateJobsBadge(count) {
   if (!jobsControl._badge) return
   jobsControl._badge.innerText = count

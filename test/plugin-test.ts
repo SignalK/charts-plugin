@@ -530,10 +530,20 @@ describe('proxy tile caching policy', () => {
   let receivedHeader: string | string[] | undefined
   let receivedUrl: string | undefined
   let resourceRegistrations: number
+  // While set, tile responses wait for releaseTiles(), so a seeding job
+  // stays running.
+  let holdTiles: boolean
+  let heldTiles: Array<() => void>
+  const releaseTiles = () => {
+    holdTiles = false
+    for (const respond of heldTiles.splice(0)) respond()
+  }
 
   beforeEach(async () => {
     const { app, server } = await createDefaultApp()
     resourceRegistrations = 0
+    holdTiles = false
+    heldTiles = []
     Object.assign(app.config, { version: '2.33.0' })
     Object.assign(app, {
       registerResourceProvider: () => resourceRegistrations++
@@ -554,8 +564,13 @@ describe('proxy tile caching policy', () => {
       tileRequests++
       receivedHeader = req.headers['x-chart-test']
       receivedUrl = req.url
-      res.writeHead(upstreamStatus, { 'Content-Type': 'image/png' })
-      res.end(`tile-${tileRequests}`)
+      const body = `tile-${tileRequests}`
+      const respond = () => {
+        res.writeHead(upstreamStatus, { 'Content-Type': 'image/png' })
+        res.end(body)
+      }
+      if (holdTiles) heldTiles.push(respond)
+      else respond()
     })
     await new Promise<void>((resolve) =>
       upstream.listen(0, '127.0.0.1', resolve)
@@ -563,6 +578,7 @@ describe('proxy tile caching policy', () => {
   })
 
   afterEach(async () => {
+    releaseTiles()
     // Wait for the cache handle to close: Windows refuses to delete an open
     // SQLite file.
     await stop()
@@ -686,6 +702,68 @@ describe('proxy tile caching policy', () => {
     }
     expect(fs.readdirSync(cachePath)).to.deep.equal([])
     expect(tileRequests).to.equal(0)
+  })
+
+  // A cache that holds a provider's "access blocked" image keeps serving it,
+  // because the cache is read before the network. Clearing the cache is how
+  // the user gets real tiles again once the cause is fixed.
+  it('clears the cache so every tile is fetched from the remote again', async () => {
+    installCachedFixture()
+    await start(true)
+    const cached = await get(testServer, tileRoute)
+    expect(cached.body.equals(cachedTile)).to.equal(true)
+    expect(tileRequests).to.equal(0)
+
+    const cleared = await request
+      .execute(`http://localhost:${serverPort(testServer)}`)
+      .delete('/signalk/chart-tiles/cache/proxy-policy')
+    expect(cleared.status).to.equal(200)
+    expect(cleared.body.provider).to.equal('proxy-policy')
+    expect(cleared.body.deletedTiles).to.be.greaterThan(0)
+
+    const fetched = await get(testServer, tileRoute)
+    expect(fetched.status).to.equal(200)
+    expect(fetched.body.toString()).to.equal('tile-1')
+    expect(tileRequests).to.equal(1)
+  })
+
+  it('refuses to clear the cache while a seeding job for it runs', async function () {
+    // The job checks free disk space before its first fetch, which spawns a
+    // process on Windows.
+    this.timeout(15000)
+    await start(true)
+    holdTiles = true
+    const job = await request
+      .execute(`http://localhost:${serverPort(testServer)}`)
+      .post('/signalk/chart-tiles/cache/proxy-policy')
+      .send({
+        action: 'start',
+        maxZoom: '2',
+        bbox: { minLon: 0, minLat: 0, maxLon: 1, maxLat: 1 }
+      })
+    expect(job.status).to.equal(202)
+    // The job is running once its first tile request reached the upstream.
+    const deadline = Date.now() + 10000
+    while (heldTiles.length === 0 && Date.now() < deadline) await wait(10)
+    expect(heldTiles.length).to.be.greaterThan(0)
+
+    const refused = await request
+      .execute(`http://localhost:${serverPort(testServer)}`)
+      .delete('/signalk/chart-tiles/cache/proxy-policy')
+    expect(refused.status).to.equal(409)
+  })
+
+  it('reports clearing an unknown or uncached provider as an error', async () => {
+    await start(false)
+    const uncached = await request
+      .execute(`http://localhost:${serverPort(testServer)}`)
+      .delete('/signalk/chart-tiles/cache/proxy-policy')
+    expect(uncached.status).to.equal(400)
+    expect(uncached.text).to.match(/caching is disabled/i)
+    const unknown = await request
+      .execute(`http://localhost:${serverPort(testServer)}`)
+      .delete('/signalk/chart-tiles/cache/does-not-exist')
+    expect(unknown.status).to.equal(404)
   })
 
   it('keeps token authentication when only the tile cache is disabled', async () => {

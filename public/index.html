@@ -127,6 +127,14 @@
           >
             Delete Cached Tiles for this region
           </button>
+          <button
+            id="clearCacheButton"
+            class="btn btn--danger"
+            type="button"
+            onclick="clearCache()"
+          >
+            Clear Entire Cache for this provider
+          </button>
         </fieldset>
         <span id="response" class="hidden"
           >New seeding job added, Click jobs to view details</span
@@ -340,6 +348,20 @@
           cache, the database size on disk will not shrink due to how sqlite
           database are managed. Use compact file after seeding option to free
           the diskspace.
+        </p>
+        <p>
+          <code>Clear Entire Cache for this provider:</code> button removes
+          every cached tile of the selected chart provider, whatever the region.
+          Use it when the cache holds tiles that are wrong, for example an
+          "access blocked" image the tile server sent before its usage policy
+          was met: the cache is read before the tile server, so such a tile is
+          served until it is removed. Afterwards every tile is fetched from the
+          tile server again. It is refused while a seeding job for the provider
+          runs.
+        </p>
+        <p>
+          ⚠️ <strong>Warning:</strong> Tiles seeded for offline use are removed
+          too, and have to be seeded again.
         </p>
         <h2 id="job-progress">Job Progress</h2>
         <p>

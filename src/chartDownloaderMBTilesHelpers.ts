@@ -271,3 +271,49 @@ export function vacuumMbtiles(db: DatabaseSync): void {
   db.exec('VACUUM')
   db.exec('PRAGMA journal_mode=WAL')
 }
+
+/**
+ * Removes every tile from a proxy cache and returns how many it held.
+ *
+ * The handle stays open, so tile requests keep working and refill the cache
+ * from the remote. Tiles still queued in memory are written first: written
+ * after the delete, a queued copy of a bad tile would survive it.
+ */
+export async function clearMbtilesCache(
+  handle: MBTilesHandle
+): Promise<number> {
+  const commit = handle._commit
+  if (commit) {
+    await new Promise<void>((resolve, reject) =>
+      commit.call(handle, (err) => (err ? reject(err) : resolve()))
+    )
+  }
+  const db = handle._db
+  if (!db) throw new Error('The tile cache has no open database')
+  // @signalk/mbtiles stores tiles in map and images, behind a tiles view; an
+  // MBTiles file from elsewhere may hold them in a plain tiles table.
+  const tilesTable =
+    (
+      db
+        .prepare("SELECT type FROM sqlite_master WHERE name = 'tiles'")
+        .get() as { type: string } | undefined
+    )?.type === 'table'
+  const { tiles } = db
+    .prepare(`SELECT COUNT(*) AS tiles FROM ${tilesTable ? 'tiles' : 'map'}`)
+    .get() as { tiles: number }
+  db.exec('BEGIN')
+  try {
+    if (tilesTable) {
+      db.exec('DELETE FROM tiles')
+    } else {
+      db.exec('DELETE FROM map')
+      db.exec('DELETE FROM images')
+    }
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  return tiles
+}
