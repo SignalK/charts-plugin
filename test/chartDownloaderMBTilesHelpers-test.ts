@@ -13,14 +13,19 @@
  * is enough.
  */
 
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
 import { expect } from 'chai'
 import { DatabaseSync } from 'node:sqlite'
 import {
   deleteTilesInChunks,
   getMBTilesForPolygon,
+  openOrCreateMbtiles,
   purgeAllOrphanImages,
   vacuumMbtiles
 } from '../src/chartDownloaderMBTilesHelpers'
+import type { ChartProvider } from '../src/types'
 import { convertBboxToGeoJSON } from '../src/chartDownloaderTileHelpers'
 
 // Build an in-memory SQLite db with the mbtiles tables the helpers touch.
@@ -254,5 +259,38 @@ describe('chartDownloaderMBTilesHelpers: vacuumMbtiles', () => {
     await deleteTilesInChunks(db, tiles(), 25)
     expect(() => vacuumMbtiles(db)).to.not.throw()
     expect(countMap(db)).to.equal(50)
+  })
+})
+
+describe('chartDownloaderMBTilesHelpers: openOrCreateMbtiles', () => {
+  let root: string
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'charts-open-'))
+  })
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const provider = {
+    identifier: 'cache',
+    name: 'Cache',
+    format: 'png',
+    minzoom: 1,
+    maxzoom: 5
+  } as ChartProvider
+
+  // The cache path is a file path, not a URL. Characters that mean something
+  // in a URL ('#', '%', a Windows drive letter) must reach SQLite unchanged,
+  // otherwise the cache opens somewhere else or not at all.
+  it('creates the cache at exactly the given path', async () => {
+    const dir = path.join(root, 'charts #1 %41')
+    const file = path.join(dir, 'cache.mbtiles')
+    const handle = await openOrCreateMbtiles(file, provider)
+    try {
+      expect(fs.existsSync(file)).to.equal(true)
+      expect(fs.readdirSync(root)).to.deep.equal(['charts #1 %41'])
+    } finally {
+      await new Promise<void>((resolve) => handle.close(() => resolve()))
+    }
   })
 })

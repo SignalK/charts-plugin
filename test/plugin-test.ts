@@ -563,7 +563,9 @@ describe('proxy tile caching policy', () => {
   })
 
   afterEach(async () => {
-    plugin.stop()
+    // Wait for the cache handle to close: Windows refuses to delete an open
+    // SQLite file.
+    await stop()
     await Promise.all(
       [testServer, upstream].map(
         (server) =>
