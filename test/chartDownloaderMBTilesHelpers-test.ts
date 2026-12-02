@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   deleteTilesInChunks,
   getMBTilesForPolygon,
+  clearMbtilesCache,
   openOrCreateMbtiles,
   purgeAllOrphanImages,
   vacuumMbtiles
@@ -289,6 +290,41 @@ describe('chartDownloaderMBTilesHelpers: openOrCreateMbtiles', () => {
     try {
       expect(fs.existsSync(file)).to.equal(true)
       expect(fs.readdirSync(root)).to.deep.equal(['charts #1 %41'])
+    } finally {
+      await new Promise<void>((resolve) => handle.close(() => resolve()))
+    }
+  })
+
+  // putTile only queues a tile; a queued tile written after the delete
+  // would survive the clear.
+  it('clears every tile, including those still queued in memory', async () => {
+    const handle = await openOrCreateMbtiles(
+      path.join(root, 'cache.mbtiles'),
+      provider
+    )
+    try {
+      const put = (x: number) =>
+        new Promise<void>((resolve, reject) =>
+          handle.putTile(3, x, 1, Buffer.from(`tile-${x}`), (err) =>
+            err ? reject(err) : resolve()
+          )
+        )
+      for (let x = 0; x < 5; x++) await put(x)
+
+      expect(await clearMbtilesCache(handle)).to.equal(5)
+
+      const db = handle._db!
+      const count = (table: string) =>
+        (
+          db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as {
+            n: number
+          }
+        ).n
+      expect(count('map')).to.equal(0)
+      expect(count('images')).to.equal(0)
+      // Nothing left queued to land after the clear.
+      await new Promise<void>((resolve) => handle._commit!(() => resolve()))
+      expect(count('map')).to.equal(0)
     } finally {
       await new Promise<void>((resolve) => handle.close(() => resolve()))
     }

@@ -15,7 +15,10 @@ import {
   ChartDownloader,
   JobOptions
 } from './chartDownloader'
-import { openOrCreateMbtiles } from './chartDownloaderMBTilesHelpers'
+import {
+  clearMbtilesCache,
+  openOrCreateMbtiles
+} from './chartDownloaderMBTilesHelpers'
 import {
   chartProviderFromTokenConfig,
   validateTokenProviderConfig
@@ -1182,6 +1185,60 @@ const createPlugin = (app: ChartProviderApp): Plugin => {
             .send(`No migration recorded for "${identifier}" in this session.`)
         }
         return res.status(200).json({ provider: identifier, ...status })
+      }
+    )
+
+    // Empty a provider's proxy cache. The cache is read before the network,
+    // so a tile cached while the remote answered with an error image (an
+    // "access blocked" notice) keeps being served; after this every tile is
+    // fetched from the remote again.
+    app.delete(
+      `${chartTilesPath}/cache/:identifier`,
+      async (req: Request<{ identifier: string }>, res: Response) => {
+        const { identifier } = req.params
+        const provider = chartProviders[identifier]
+        if (!provider) return res.status(404).send('Provider not found')
+        if (provider.cacheEnabled === false) {
+          return res
+            .status(400)
+            .send('Tile caching is disabled for this provider.')
+        }
+        const handle = provider._mbtilesHandle
+        if (!handle) {
+          return res
+            .status(400)
+            .send(
+              `Provider "${identifier}" has no working mbtiles cache. ` +
+                `Configure proxy:true and ensure cachePath is writable.`
+            )
+        }
+        if (
+          ChartSeedingManager.hasRunningJob(identifier) ||
+          migrationStatuses.get(identifier)?.state === 'running'
+        ) {
+          return res
+            .status(409)
+            .send(
+              `A seeding, delete or migration job is running for ` +
+                `"${identifier}". Stop it before clearing the cache.`
+            )
+        }
+        try {
+          const deletedTiles = await clearMbtilesCache(handle)
+          console.log(
+            `[charts-plugin] cache for "${identifier}" cleared: ` +
+              `${deletedTiles} tiles deleted`
+          )
+          return res.status(200).json({ provider: identifier, deletedTiles })
+        } catch (err) {
+          console.warn(
+            `[charts-plugin] clearing the cache for "${identifier}" failed: ` +
+              (err as Error).message
+          )
+          return res
+            .status(500)
+            .send(`Clearing the cache failed: ${(err as Error).message}`)
+        }
       }
     )
 

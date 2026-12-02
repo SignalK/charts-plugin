@@ -194,6 +194,16 @@ When `cachePath` is set (or defaulted to `~/.signalk/charts/`) the plugin organi
 
 The scanner also skips any top-level entry whose name starts with `.`. On startup the plugin migrates pre-3.7 layouts (`<id>.mbtiles_` and `mbtiles/` subdir) into this shape automatically; the migration is idempotent so a repeat startup is a no-op.
 
+### Clearing a provider's cache
+
+The cache is read before the tile server, so a tile cached while the server answered with an error image keeps being served. tile.openstreetmap.org, for example, sends an "access blocked" image with HTTP 200 to clients that don't follow its usage policy, and adding a proper `User-Agent` header afterwards doesn't replace the tiles already cached. Clear the cache to fetch every tile again: use the **Clear Entire Cache for this provider** button in the webapp, or
+
+```bash
+curl -X DELETE http://localhost:3000/signalk/chart-tiles/cache/<provider-id>
+```
+
+It answers `{"provider": "<provider-id>", "deletedTiles": <n>}`. Tiles seeded for offline use are removed too. The request is refused with 409 while a seeding, delete or migration job runs for the provider.
+
 ### Migrating a pre-3.7 PNG cache
 
 Versions before 3.7 stored proxy-cached tiles as one PNG per tile under `<cachePath>/<provider.name>/<z>/<x>/<y>.<format>`. The 3.7 release moves all caching into mbtiles. To reuse an existing PNG cache instead of re-downloading:
