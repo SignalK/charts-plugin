@@ -70,10 +70,23 @@ describe('chartDownloaderTileHelpers: lonLatToTileXY', () => {
     }
   })
 
+  // A region split at the antimeridian has an edge at exactly 180, and a
+  // polar one can reach past the Web Mercator limit: neither may name a
+  // tile outside the grid, which a seeding job would request and fail on.
+  it('keeps longitude 180 and polar latitudes inside the tile grid', () => {
+    for (let z = 0; z <= 5; z++) {
+      const last = 2 ** z - 1
+      expect(lonLatToTileXY(180, 0, z)[0], `x at z=${z}`).to.equal(last)
+      expect(lonLatToTileXY(0, -89.9, z)[1], `y at z=${z}`).to.equal(last)
+      expect(lonLatToTileXY(0, 89.9, z)[1], `y at z=${z}`).to.equal(0)
+    }
+  })
+
   it('round-trips via tileToBBox: tile -> bbox -> tile', () => {
     // Pick a tile, get its bbox, sample a point well inside, convert back.
-    // The mid-tile point should map to the same tile across zooms.
-    for (let z = 2; z <= 8; z++) {
+    // The mid-tile point should map to the same tile across zooms. Tile
+    // (5, 7) exists from z=3, where the grid is 8 x 8.
+    for (let z = 3; z <= 8; z++) {
       const tx = 5
       const ty = 7
       const [minLon, minLat, maxLon, maxLat] = tileToBBox(tx, ty, z)
@@ -338,5 +351,22 @@ describe('chartDownloaderTileHelpers: countTilesAdaptiveIterative', () => {
     const count = countTilesAdaptiveIterative(degenerate, 3, 5)
     expect(Number.isFinite(count)).to.equal(true)
     expect(count).to.be.at.least(0)
+  })
+
+  // A seeding job over a large area at a high minimum zoom: the whole world
+  // at z=12 is 4^12 (about 16.8 million) tiles. Counting must not hold one
+  // object per tile, which ran the server out of memory.
+  it('counts a world-sized area at a high minimum zoom without listing its tiles', function () {
+    this.timeout(2000)
+    const fc = polygonAroundBbox(-179.99, -85, 179.99, 85)
+    const count = countTilesAdaptiveIterative(fc, 12, 12)
+    expect(count).to.be.within(0.99 * 4 ** 12, 4 ** 12)
+  })
+
+  it('counts only the zoom levels from minZoom to maxZoom', () => {
+    const fc = polygonAroundBbox(-179.99, -85, 179.99, 85)
+    const levels = [5, 6, 7].reduce((sum, z) => sum + 4 ** z, 0)
+    const count = countTilesAdaptiveIterative(fc, 5, 7)
+    expect(count).to.be.within(0.99 * levels, levels)
   })
 })
