@@ -4,6 +4,18 @@ import type { DatabaseSync } from 'node:sqlite'
 export type MapSourceType =
   'tilelayer' | 'S-57' | 'WMS' | 'WMTS' | 'mapstyleJSON' | 'tileJSON'
 
+// Source types whose URL is a document describing the chart, not a
+// {z}/{x}/{y} tile template. The tile proxy cannot serve them.
+export const DOCUMENT_SOURCE_TYPES: ReadonlySet<MapSourceType> = new Set([
+  'mapstyleJSON',
+  'tileJSON'
+])
+
+const VECTOR_TILE_FORMATS: ReadonlySet<string> = new Set(['pbf', 'mvt'])
+
+export const isVectorTileFormat = (format: string | undefined): boolean =>
+  format !== undefined && VECTOR_TILE_FORMATS.has(format.toLowerCase())
+
 // Shape of the @signalk/mbtiles handle as the plugin uses it. The library is
 // CJS and untyped, so we describe the call sites rather than re-declaring the
 // full module surface.
@@ -58,6 +70,10 @@ export interface MBTilesMetadata {
   minzoom?: number
   maxzoom?: number
   format?: string
+  // "overlay" or "baselayer" in the MBTiles spec; chart converters also write
+  // a chart source type such as "S-57" here. Not always a string: keys of the
+  // `json` metadata row are merged in as they are.
+  type?: unknown
   scale?: string
   vector_layers?: Array<{ id: string }>
 }
@@ -109,7 +125,7 @@ export interface OnlineChartProvider {
   minzoom: number
   maxzoom: number
   serverType: MapSourceType
-  format: 'png' | 'jpg'
+  format: 'png' | 'jpg' | 'webp' | 'pbf' | 'mvt'
   url: string
   proxy: boolean
   cacheEnabled?: boolean

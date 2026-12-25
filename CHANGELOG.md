@@ -4,6 +4,29 @@ This file tracks user-visible changes between released versions. For the
 full commit history, see the [git log](https://github.com/SignalK/charts-plugin/commits/master)
 or the [GitHub releases](https://github.com/SignalK/charts-plugin/releases).
 
+## Unreleased
+
+### Changed
+
+- **Local S-57 charts are reported as type `S-57`.** Vector MBTiles whose
+  layers are S-57 object classes (`DEPARE`, `SOUNDG`, ...), or whose metadata
+  says `type: S-57`, were reported as `tilelayer`. Clients with S-57 support,
+  such as Freeboard-SK, now draw them with chart symbology. Set the metadata
+  `type` to `tilelayer` to keep the previous behaviour.
+
+### Fixed
+
+- Local charts with `mvt` or `webp` tiles are served instead of answering 404.
+- Gzipped vector tiles in a tile directory are sent with
+  `Content-Encoding: gzip`, so clients can read them.
+- A tile directory whose `metadata.json` has no `type` is reported as
+  `tilelayer` instead of without a type.
+- Proxied vector tiles are sent as `application/x-protobuf`, with
+  `Content-Encoding: gzip` when the tile is gzipped, instead of `image/pbf`.
+- The proxy option is ignored for `mapstyleJSON` and `tileJSON` providers. It
+  replaced the URL of the document with a tile URL, so the chart never loaded.
+  Clients now receive the configured URL, including any API key in it.
+
 ## v3.7.0 (unreleased)
 
 The big change in 3.7 is the `ChartDownloader` rewrite (PR #84) plus the

@@ -77,6 +77,8 @@ For WMS & WMTS sources you can specify the layers you wish to display.
 
 A proxy for online charts can be created using the "Proxy through SignalK server" option. If enabled tiles will be fetched from the remote server and, by default, cached by the SignalK server making it possible to store the tiles for offline usage. Additional http headers can be passed to the remote server by adding colon separated headers, e.g. User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64). User-Agent is the header name and Mozilla... will be the value.
 
+The proxy option is ignored for `mapstyleJSON` and `tileJSON` sources: their URL is a document that describes the chart, not a tile source, so clients receive the URL and load it directly. Any API key in the URL is visible to them, and the configured headers are not sent.
+
 #### Proxy without a tile cache
 
 The proxy can be needed even when server-side tile caching is not wanted. For
@@ -226,6 +228,10 @@ curl http://localhost:3000/signalk/chart-tiles/cache/<provider-id>/migrate
 - Directory with cached [TMS](https://wiki.osgeo.org/wiki/Tile_Map_Service_Specification) tiles and `tilemapresource.xml`
 - Directory with XYZ tiles and `metadata.json`
 - Online [TMS](https://wiki.osgeo.org/wiki/Tile_Map_Service_Specification)
+
+Tiles can be raster (`png`, `jpg`, `webp`) or vector (`pbf`, `mvt`).
+
+Vector MBTiles converted from S-57 ENCs are reported with the chart type `S-57`, so that clients can apply chart symbology. They are recognised by their layer names (`LNDARE`, `DEPARE`, `DEPCNT`, `COALNE` or `SOUNDG`). A `type` of `S-57` or `tilelayer` in the MBTiles metadata takes precedence.
 
 Publicly available MBTiles charts can be found from:
 

@@ -6,6 +6,7 @@ import { apiRoutePrefix } from './constants'
 import { composeStatus, ChartPathCount } from './pluginStatus'
 import {
   ChartProvider,
+  DOCUMENT_SOURCE_TYPES,
   MBTilesHandle,
   OnlineChartProvider,
   TokenProviderConfig
@@ -265,7 +266,7 @@ const createPlugin = (app: ChartProviderApp): Plugin => {
               type: 'boolean',
               title: 'Proxy through signalk server',
               description:
-                'Serve remote tiles through the Signal K server. Tiles are cached unless "Cache proxied tiles" is disabled. Only meaningful for tilelayer / WMS / WMTS providers; mapstyleJSON and tileJSON providers describe style/source manifests.',
+                'Serve remote tiles through the Signal K server. Tiles are cached unless "Cache proxied tiles" is disabled. Ignored for mapstyleJSON and tileJSON providers, whose URL is a document rather than a tile source.',
               default: false
             },
             headers: {
@@ -544,6 +545,13 @@ const createPlugin = (app: ChartProviderApp): Plugin => {
     activeOnlineProviders = {}
     for (const data of props.onlineChartProviders ?? []) {
       const provider = convertOnlineProviderConfig(data)
+      if (data.proxy && !provider.proxy) {
+        console.warn(
+          `Signal K Charts: ignoring the proxy option of "${data.name}". ` +
+            `A ${provider.type} URL is a document, not a tile source, so ` +
+            `clients receive the URL and load it without the configured headers.`
+        )
+      }
       if (activeOnlineProviders[provider.identifier]) {
         app.debug(
           `Duplicate online provider identifier "${provider.identifier}" ` +
@@ -1522,6 +1530,11 @@ const convertOnlineProviderConfig = (provider: OnlineChartProvider) => {
     }, {})
   }
 
+  const type = provider.serverType ? provider.serverType : 'tilelayer'
+  // Proxying replaces the URL with a tile template, which would leave clients
+  // without the document that describes the chart.
+  const proxy = Boolean(provider.proxy) && !DOCUMENT_SOURCE_TYPES.has(type)
+
   const data = {
     identifier: id,
     name: provider.name,
@@ -1531,21 +1544,19 @@ const convertOnlineProviderConfig = (provider: OnlineChartProvider) => {
     maxzoom: Math.min(Math.max(MIN_ZOOM, provider.maxzoom), MAX_ZOOM),
     format: provider.format,
     scale: 250000,
-    type: provider.serverType ? provider.serverType : 'tilelayer',
+    type,
     style: provider.style ? provider.style : null,
     v1: {
-      tilemapUrl: provider.proxy
-        ? `~tilePath~/${id}/{z}/{x}/{y}`
-        : provider.url,
+      tilemapUrl: proxy ? `~tilePath~/${id}/{z}/{x}/{y}` : provider.url,
       chartLayers: provider.layers ? provider.layers : null
     },
     v2: {
-      url: provider.proxy ? `~tilePath~/${id}/{z}/{x}/{y}` : provider.url,
+      url: proxy ? `~tilePath~/${id}/{z}/{x}/{y}` : provider.url,
       layers: provider.layers ? provider.layers : null
     },
-    proxy: provider.proxy ? provider.proxy : false,
+    proxy,
     cacheEnabled: provider.cacheEnabled !== false,
-    remoteUrl: provider.proxy ? provider.url : null,
+    remoteUrl: proxy ? provider.url : null,
     headers: parseHeaders(provider.headers)
   }
   return data
