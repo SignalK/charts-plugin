@@ -4,7 +4,7 @@ This file tracks user-visible changes between released versions. For the
 full commit history, see the [git log](https://github.com/SignalK/charts-plugin/commits/master)
 or the [GitHub releases](https://github.com/SignalK/charts-plugin/releases).
 
-## Unreleased
+## v3.10.0
 
 ### Changed
 
