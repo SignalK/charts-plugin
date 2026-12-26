@@ -149,13 +149,15 @@ describe('tileServer: isAllowedTileFormat', () => {
     expect(isAllowedTileFormat('jpeg')).to.equal(true)
   })
 
-  it('accepts the pbf vector extension', () => {
-    expect(isAllowedTileFormat('pbf')).to.equal(true)
+  it('accepts every format the plugin config offers', () => {
+    for (const format of ['png', 'jpg', 'webp', 'pbf', 'mvt']) {
+      expect(isAllowedTileFormat(format), format).to.equal(true)
+    }
   })
 
   it('rejects unknown extensions', () => {
     expect(isAllowedTileFormat('gif')).to.equal(false)
-    expect(isAllowedTileFormat('webp')).to.equal(false)
+    expect(isAllowedTileFormat('json')).to.equal(false)
   })
 
   it('rejects empty and undefined inputs', () => {
@@ -296,6 +298,13 @@ describe('tileServer: validateSeedableProvider', () => {
     const err = validateSeedableProvider(provider('tilelayer', false))
     expect(err).to.be.a('string')
     expect(err).to.match(/proxied|proxy/i)
+  })
+
+  it('names the type, not the proxy option, when the type is the obstacle', () => {
+    // Enabling the proxy would not make a style document seedable.
+    const err = validateSeedableProvider(provider('mapstyleJSON', false))
+    expect(err).to.include('mapstyleJSON')
+    expect(err).to.not.match(/proxied/i)
   })
 
   it('exposes exactly the raster tile types as seedable', () => {

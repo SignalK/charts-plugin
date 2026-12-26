@@ -2,7 +2,13 @@ import path from 'path'
 import { XMLParser } from 'fast-xml-parser'
 import { Dirent, promises as fs } from 'fs'
 import pLimit from 'p-limit'
-import { ChartProvider, MBTilesHandle, MBTilesMetadata } from './types'
+import {
+  ChartProvider,
+  isVectorTileFormat,
+  MapSourceType,
+  MBTilesHandle,
+  MBTilesMetadata
+} from './types'
 import { mbtilesUri, type MbtilesUri } from './mbtilesUri'
 import { EXPORTS_DIR, WORKING_DIR } from './cacheLayout'
 
@@ -212,6 +218,9 @@ function openMbtilesFile(
       }
       const identifier = filename.replace(/\.mbtiles$/i, '')
       const boundsArray = parseBoundsFromMetadata(metadata.bounds)
+      const vectorLayers = metadata.vector_layers
+        ? parseVectorLayers(metadata.vector_layers)
+        : []
       const data: ChartProvider = {
         _fileFormat: 'mbtiles',
         _filePath: file,
@@ -224,19 +233,15 @@ function openMbtilesFile(
         minzoom: metadata.minzoom,
         maxzoom: metadata.maxzoom,
         format: metadata.format,
-        type: 'tilelayer',
+        type: mbtilesChartType(metadata, vectorLayers),
         scale: parseInt(metadata.scale ?? '') || 250000,
         v1: {
           tilemapUrl: `~tilePath~/${identifier}/{z}/{x}/{y}`,
-          chartLayers: metadata.vector_layers
-            ? parseVectorLayers(metadata.vector_layers)
-            : []
+          chartLayers: vectorLayers
         },
         v2: {
           url: `~tilePath~/${identifier}/{z}/{x}/{y}`,
-          layers: metadata.vector_layers
-            ? parseVectorLayers(metadata.vector_layers)
-            : []
+          layers: vectorLayers
         }
       }
       return data
@@ -266,6 +271,33 @@ function parseBoundsFromMetadata(
 
 function parseVectorLayers(layers: Array<{ id: string }>) {
   return layers.map((l) => l.id)
+}
+
+// S-57 object classes that practically every ENC has at least one of. ENC
+// converters name the tile layers after the object classes.
+const S57_MARKER_LAYERS: ReadonlySet<string> = new Set([
+  'LNDARE',
+  'DEPARE',
+  'DEPCNT',
+  'COALNE',
+  'SOUNDG'
+])
+
+// Clients pick S-52 chart symbology by the type "S-57", so an ENC reported as
+// a plain tilelayer is drawn without it. An explicit type in the metadata
+// wins; the spec's own "overlay" / "baselayer" say nothing about the content.
+// Example: format "pbf", type "overlay", layers ["DEPARE", "SOUNDG"] -> "S-57"
+//          format "pbf", type "baselayer", layers ["water"] -> "tilelayer"
+function mbtilesChartType(
+  metadata: MBTilesMetadata,
+  layerIds: string[]
+): MapSourceType {
+  if (!isVectorTileFormat(metadata.format)) return 'tilelayer'
+  const explicitType =
+    typeof metadata.type === 'string' ? metadata.type.toLowerCase() : undefined
+  if (explicitType === 's-57') return 'S-57'
+  if (explicitType === 'tilelayer') return 'tilelayer'
+  return layerIds.some((id) => S57_MARKER_LAYERS.has(id)) ? 'S-57' : 'tilelayer'
 }
 
 function directoryToMapInfo(
@@ -400,7 +432,7 @@ function parseMetadataJson(metadataJson: string) {
         minzoom: parseIntIfNotUndefined(metadata.minzoom),
         maxzoom: parseIntIfNotUndefined(metadata.maxzoom),
         format: metadata.format,
-        type: metadata.type,
+        type: metadata.type || 'tilelayer',
         scale: parseInt(metadata.scale) || 250000,
         identifier: '',
         _filePath: ''

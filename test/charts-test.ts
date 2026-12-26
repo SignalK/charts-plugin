@@ -10,6 +10,7 @@ import os from 'os'
 import path from 'path'
 import { expect } from 'chai'
 import { findCharts } from '../src/charts'
+import { writeVectorMbtiles } from './helpers/vectorMbtiles'
 
 const CHARTS_DIR = path.resolve(__dirname, 'charts')
 
@@ -112,5 +113,80 @@ describe('charts: findCharts paths', () => {
     expect(result.test!._fileFormat).to.equal('mbtiles')
     expect(fs.readdirSync(root)).to.deep.equal(['charts #1 %41'])
     result.test!._mbtilesHandle?.close(() => undefined)
+  })
+})
+
+describe('charts: MBTiles chart type', () => {
+  let root: string
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'charts-type-'))
+  })
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const typeOf = async (
+    layerIds: string[],
+    metadata: Record<string, string> = {}
+  ) => {
+    writeVectorMbtiles(path.join(root, 'chart.mbtiles'), layerIds, metadata)
+    const { chart } = await findCharts(root)
+    expect(chart, 'chart.mbtiles').to.exist
+    await new Promise<void>((resolve) =>
+      chart!._mbtilesHandle!.close(() => resolve())
+    )
+    return chart!.type
+  }
+
+  // An ENC converted with GDAL and tippecanoe: one tile layer per S-57 object
+  // class, and the MBTiles spec's own layer type.
+  it('reports S-57 for vector tiles whose layers are S-57 object classes', async () => {
+    expect(
+      await typeOf(['M_COVR', 'DEPARE', 'SOUNDG'], { type: 'overlay' })
+    ).to.equal('S-57')
+  })
+
+  for (const layer of ['LNDARE', 'DEPARE', 'DEPCNT', 'COALNE', 'SOUNDG']) {
+    it(`recognises S-57 by the ${layer} layer alone`, async () => {
+      expect(await typeOf([layer])).to.equal('S-57')
+    })
+  }
+
+  it('recognises S-57 layers in mvt tiles', async () => {
+    expect(await typeOf(['DEPARE'], { format: 'mvt' })).to.equal('S-57')
+  })
+
+  it('reports tilelayer for an OpenMapTiles base map', async () => {
+    expect(
+      await typeOf(['water', 'landcover', 'transportation'], {
+        type: 'baselayer'
+      })
+    ).to.equal('tilelayer')
+  })
+
+  it('reports tilelayer for vector tiles that name no layers', async () => {
+    expect(await typeOf([])).to.equal('tilelayer')
+  })
+
+  it('takes an explicit S-57 type, in any case, over the layer names', async () => {
+    expect(await typeOf(['custom'], { type: 's-57' })).to.equal('S-57')
+  })
+
+  it('takes an explicit tilelayer type over S-57 layer names', async () => {
+    expect(await typeOf(['DEPARE'], { type: 'tilelayer' })).to.equal(
+      'tilelayer'
+    )
+  })
+
+  it('ignores a type that is not a string', async () => {
+    const json = JSON.stringify({ type: 1, vector_layers: [{ id: 'DEPARE' }] })
+    expect(await typeOf([], { json })).to.equal('S-57')
+  })
+
+  // Clients decode S-57 charts as vector tiles, which images are not.
+  it('never reports S-57 for raster tiles', async () => {
+    expect(await typeOf(['DEPARE'], { format: 'png', type: 'S-57' })).to.equal(
+      'tilelayer'
+    )
   })
 })

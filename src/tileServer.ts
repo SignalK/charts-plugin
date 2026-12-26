@@ -1,7 +1,8 @@
 import path from 'path'
+import { promises as fs } from 'fs'
 import { Response } from 'express'
 import { OutgoingHttpHeaders } from 'http'
-import { ChartProvider, MapSourceType } from './types'
+import { ChartProvider, isVectorTileFormat, MapSourceType } from './types'
 import { ChartDownloader, FailureKind } from './chartDownloader'
 
 /**
@@ -31,9 +32,19 @@ export const responseHttpOptions = {
   dotfiles: 'allow' as const
 }
 
-// Tile file extensions recognised on the filesystem path. Add new entries
-// here when a new raster or vector format is supported.
-const ALLOWED_TILE_FORMATS = new Set(['png', 'jpg', 'jpeg', 'pbf'])
+// Tile formats served from local charts, which are also the file extensions
+// looked for in tile directories. When adding a format, also add it to the
+// `format` enums of the config schema in index.ts, to OnlineChartProvider in
+// types.ts, to TILE_EXTENSION in cacheLayout.ts, and to VECTOR_TILE_FORMATS in
+// types.ts if it is a vector format.
+const ALLOWED_TILE_FORMATS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'pbf',
+  'mvt'
+])
 
 export const isAllowedTileFormat = (format: string | undefined): boolean => {
   if (!format) return false
@@ -122,21 +133,42 @@ export const SEEDABLE_SOURCE_TYPES: ReadonlySet<MapSourceType> = new Set([
 export const validateSeedableProvider = (
   provider: ChartProvider
 ): string | undefined => {
+  // Checked first: enabling the proxy, as the next message suggests, does not
+  // help a type that cannot be seeded.
+  if (!SEEDABLE_SOURCE_TYPES.has(provider.type)) {
+    return `Chart type "${provider.type}" cannot be seeded. Seeding prefetches raster tiles; supported types are ${[
+      ...SEEDABLE_SOURCE_TYPES
+    ].join(', ')}.`
+  }
   if (provider.proxy !== true) {
     return `Chart "${provider.identifier}" is not proxied, so there is no tile cache to seed. Enable "Proxy through SignalK server" for this provider.`
   }
   if (provider.cacheEnabled === false) {
     return `Chart "${provider.identifier}" has tile caching disabled. Enable "Cache proxied tiles" to seed it.`
   }
-  if (!SEEDABLE_SOURCE_TYPES.has(provider.type)) {
-    return `Chart type "${provider.type}" cannot be seeded. Seeding prefetches raster tiles; supported types are ${[
-      ...SEEDABLE_SOURCE_TYPES
-    ].join(', ')}.`
-  }
   return undefined
 }
 
-export const serveTileFromFilesystem = (
+const isGzipped = (data: Buffer): boolean =>
+  data[0] === 0x1f && data[1] === 0x8b
+
+// File errors that mean "no tile here" to a client.
+const MISSING_FILE_CODES: ReadonlySet<string> = new Set([
+  'ENOENT',
+  'ENOTDIR',
+  'EACCES',
+  'EISDIR'
+])
+
+// Vector tiles are commonly stored gzipped, and clients only unpack them when
+// told to, so the encoding is read from the tile itself.
+const sendVectorTile = (res: Response, tile: Buffer): void => {
+  res.set('Content-Type', 'application/x-protobuf')
+  if (isGzipped(tile)) res.set('Content-Encoding', 'gzip')
+  res.send(tile)
+}
+
+export const serveTileFromFilesystem = async (
   res: Response,
   provider: ChartProvider,
   z: number,
@@ -154,21 +186,29 @@ export const serveTileFromFilesystem = (
     _filePath,
     `${z}/${x}/${_flipY ? flippedY : y}.${normalizedFormat}`
   )
+  if (isVectorTileFormat(normalizedFormat)) {
+    let tile: Buffer
+    try {
+      tile = await fs.readFile(file)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? ''
+      res.sendStatus(MISSING_FILE_CODES.has(code) ? 404 : 500)
+      return
+    }
+    res.set(responseHttpOptions.headers)
+    sendVectorTile(res, tile)
+    return
+  }
   // sendFile performs its own stat + dotfile / range / etag handling and
   // calls the completion callback once with an err only when something
   // went wrong (missing file, permission denied, header-already-sent
   // aborts). No need for a separate stat probe before sendFile.
   res.sendFile(file, responseHttpOptions, (err) => {
     if (!err) return
-    const code = (err as NodeJS.ErrnoException).code
+    const code = (err as NodeJS.ErrnoException).code ?? ''
     // express 5's send raises a NotFoundError (no `code`) when the file is
     // missing, instead of the bare ENOENT it surfaced under express 4.
-    if (
-      code === 'ENOENT' ||
-      code === 'EACCES' ||
-      code === 'EISDIR' ||
-      err.name === 'NotFoundError'
-    ) {
+    if (MISSING_FILE_CODES.has(code) || err.name === 'NotFoundError') {
       if (!res.headersSent) res.sendStatus(404)
     } else if (!res.headersSent) {
       res.sendStatus(500)
@@ -252,6 +292,12 @@ export const serveTileFromCacheOrRemote = async (
       return
     }
     res.sendStatus(502)
+    return
+  }
+  // fetch has already undone any Content-Encoding the upstream declared, so a
+  // tile that is still gzipped was stored that way.
+  if (isVectorTileFormat(provider.format)) {
+    sendVectorTile(res, tile.buffer)
     return
   }
   res.set('Content-Type', `image/${provider.format}`)

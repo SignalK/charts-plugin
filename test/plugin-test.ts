@@ -8,6 +8,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import http from 'http'
+import { gzipSync } from 'zlib'
 import * as _ from 'lodash'
 import express from 'express'
 import { expect } from 'chai'
@@ -24,6 +25,7 @@ import Plugin = require('../src/index')
 import expectedCharts from './expected-charts.json'
 import * as TileHelpers from '../src/chartDownloaderTileHelpers'
 import { ChartSeedingManager } from '../src/chartDownloader'
+import { rawVectorTile, writeVectorMbtiles } from './helpers/vectorMbtiles'
 
 // Global before/after hooks so every test starts from a clean static-state
 // baseline. ChartDownloader holds module-level static fields (nextJobId,
@@ -410,6 +412,219 @@ describe('GET /signalk/chart-tiles/:identifier/:z/:x/:y', () => {
         expect(response.status).to.equal(400)
       })
   })
+})
+
+describe('vector charts', () => {
+  let plugin: PluginInstance
+  let testServer: http.Server
+  let upstream: http.Server | undefined
+  let root: string
+  // The v2 API is served by the Signal K server through this callback.
+  let listV2Charts:
+    (() => Promise<Record<string, Record<string, unknown>>>) | undefined
+
+  beforeEach(async () => {
+    const { app, server } = await createDefaultApp()
+    listV2Charts = undefined
+    Object.assign(app, {
+      registerResourceProvider: (provider: {
+        methods: { listResources: NonNullable<typeof listV2Charts> }
+      }) => {
+        listV2Charts = provider.methods.listResources
+      }
+    })
+    plugin = asPluginApp(app)
+    testServer = server
+    upstream = undefined
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'charts-vector-'))
+  })
+  afterEach(async () => {
+    plugin.stop()
+    // MBTiles.close completes on setImmediate; Windows refuses to delete an
+    // open SQLite file.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    for (const server of [testServer, upstream]) {
+      if (server) await new Promise((resolve) => server.close(resolve))
+    }
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // fetch exposes the headers as sent and undoes Content-Encoding the way a
+  // browser does, so a wrong header shows up as an undecoded body.
+  const fetchTile = async (id: string) => {
+    const response = await fetch(
+      `http://localhost:${serverPort(testServer)}/signalk/chart-tiles/${id}/0/0/0`
+    )
+    return {
+      status: response.status,
+      type: response.headers.get('content-type'),
+      encoding: response.headers.get('content-encoding'),
+      cacheControl: response.headers.get('cache-control'),
+      body: Buffer.from(await response.arrayBuffer())
+    }
+  }
+
+  for (const format of ['pbf', 'mvt']) {
+    it(`serves a local S-57 chart of gzipped ${format} tiles`, async () => {
+      writeVectorMbtiles(path.join(root, 'enc.mbtiles'), ['DEPARE'], { format })
+      await plugin.start({ chartPaths: [root], cachePath: root })
+
+      const { body } = await get(testServer, '/signalk/v1/api/resources/charts')
+      expect(body.enc).to.include({ type: 'S-57', format })
+      expect(body.enc.chartLayers).to.deep.equal(['DEPARE'])
+
+      const tile = await fetchTile('enc')
+      expect(tile.status).to.equal(200)
+      expect(tile.type).to.equal('application/x-protobuf')
+      expect(tile.encoding).to.equal('gzip')
+      expect(tile.body.equals(rawVectorTile('DEPARE'))).to.equal(true)
+    })
+  }
+
+  const startDirectory = async (format: string, tile: Buffer) => {
+    const chart = path.join(root, 'tiles')
+    fs.mkdirSync(path.join(chart, '0/0'), { recursive: true })
+    fs.writeFileSync(
+      path.join(chart, 'metadata.json'),
+      JSON.stringify({ name: 'Tiles', format })
+    )
+    fs.writeFileSync(path.join(chart, `0/0/0.${format}`), tile)
+    await plugin.start({ chartPaths: [root], cachePath: root })
+  }
+
+  it('serves webp tiles from a directory', async () => {
+    await startDirectory('webp', Buffer.from('image'))
+    const tile = await fetchTile('tiles')
+    expect(tile.status).to.equal(200)
+    expect(tile.type).to.equal('image/webp')
+    expect(tile.body.toString()).to.equal('image')
+  })
+
+  for (const format of ['pbf', 'mvt']) {
+    // Unpacking an MBTiles file leaves its tiles gzipped; tippecanoe can also
+    // write them uncompressed.
+    for (const gzipped of [true, false]) {
+      it(`serves ${gzipped ? 'gzipped' : 'plain'} ${format} tiles from a directory`, async () => {
+        const plain = rawVectorTile('water')
+        await startDirectory(format, gzipped ? gzipSync(plain) : plain)
+        const { body } = await get(
+          testServer,
+          '/signalk/v1/api/resources/charts'
+        )
+        expect(body.tiles.type).to.equal('tilelayer')
+        const tile = await fetchTile('tiles')
+        expect(tile.status).to.equal(200)
+        expect(tile.type).to.equal('application/x-protobuf')
+        expect(tile.encoding).to.equal(gzipped ? 'gzip' : null)
+        expect(tile.cacheControl).to.equal('public, max-age=7776000')
+        expect(tile.body.equals(plain)).to.equal(true)
+      })
+    }
+  }
+
+  it('returns 404 for a vector tile missing from a directory', async () => {
+    await startDirectory('pbf', rawVectorTile('water'))
+    const response = await get(testServer, '/signalk/chart-tiles/tiles/1/0/0')
+    expect(response.status).to.equal(404)
+  })
+
+  it('returns 404 when a file sits where the zoom directory should be', async () => {
+    await startDirectory('pbf', rawVectorTile('water'))
+    fs.writeFileSync(path.join(root, 'tiles/1'), '')
+    const response = await get(testServer, '/signalk/chart-tiles/tiles/1/0/0')
+    expect(response.status).to.equal(404)
+  })
+
+  const startProxy = async (
+    format: string,
+    body: Buffer,
+    upstreamHeaders: http.OutgoingHttpHeaders = {}
+  ) => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        ...upstreamHeaders
+      })
+      res.end(body)
+    })
+    upstream = server
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    await plugin.start({
+      chartPaths: [path.resolve(__dirname, '../src')],
+      cachePath: root,
+      onlineChartProviders: [
+        {
+          name: 'Remote',
+          minzoom: 1,
+          maxzoom: 5,
+          format,
+          url: `http://127.0.0.1:${serverPort(server)}/{z}/{x}/{y}`,
+          proxy: true
+        }
+      ]
+    })
+  }
+
+  const raw = rawVectorTile('water')
+
+  for (const format of ['pbf', 'mvt', 'PBF']) {
+    it(`labels proxied ${format} tiles as vector tiles`, async () => {
+      await startProxy(format, raw)
+      const tile = await fetchTile('remote')
+      expect(tile.type).to.equal('application/x-protobuf')
+      expect(tile.encoding).to.equal(null)
+      expect(tile.body.equals(raw)).to.equal(true)
+    })
+  }
+
+  // Static hosts often store tiles gzipped and send them without saying so.
+  it('declares the encoding of tiles the upstream sent gzipped but unlabelled', async () => {
+    await startProxy('pbf', gzipSync(raw))
+    const tile = await fetchTile('remote')
+    expect(tile.encoding).to.equal('gzip')
+    expect(tile.body.equals(raw)).to.equal(true)
+  })
+
+  it('does not declare an encoding the proxy fetch already undid', async () => {
+    await startProxy('pbf', gzipSync(raw), { 'Content-Encoding': 'gzip' })
+    const tile = await fetchTile('remote')
+    expect(tile.encoding).to.equal(null)
+    expect(tile.body.equals(raw)).to.equal(true)
+  })
+
+  it('keeps the image content type for proxied raster tiles', async () => {
+    await startProxy('png', Buffer.from('image'))
+    const tile = await fetchTile('remote')
+    expect(tile.type).to.equal('image/png')
+    expect(tile.encoding).to.equal(null)
+  })
+
+  for (const serverType of ['mapstyleJSON', 'tileJSON']) {
+    it(`hands out the ${serverType} URL itself when the proxy is enabled`, async () => {
+      const url = 'https://example.com/chart.json'
+      await plugin.start({
+        chartPaths: [path.resolve(__dirname, '../src')],
+        cachePath: root,
+        onlineChartProviders: [
+          {
+            name: 'Document',
+            minzoom: 1,
+            maxzoom: 5,
+            format: 'pbf',
+            serverType,
+            url,
+            proxy: true
+          }
+        ]
+      })
+      const v1 = await get(testServer, '/signalk/v1/api/resources/charts')
+      expect(v1.body.document).to.include({ tilemapUrl: url, proxy: false })
+      const v2 = await listV2Charts!()
+      expect(v2.document).to.include({ url, proxy: false })
+      // No tile cache is created for a chart without tiles of its own.
+      expect(fs.readdirSync(root)).to.deep.equal([])
+    })
+  }
 })
 
 describe('chart folder watcher', function () {
